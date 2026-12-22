@@ -36,7 +36,6 @@ const COLORS = {
   textMuted: '#B8B28A',
   border: '#FFE600',
 };
-
 function isValidAddress(addr) {
   return /^0x[a-fA-F0-9]{40}$/.test((addr || '').trim());
 }
@@ -57,47 +56,35 @@ function formatPln(value) {
     maximumFractionDigits: 2,
   })} PLN`;
 }
-
 async function rpcCall(method, params = []) {
-  const res = await fetch(NETWORK_CONFIG.rpcUrl, {
+  const response = await fetch(NETWORK_CONFIG.rpcUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      jsonrpc: '2.0',
-      method,
-      params,
-      id: 1,
-    }),
+    body: JSON.stringify({ jsonrpc: '2.0', id: Date.now(), method, params }),
   });
-  const json = await res.json();
+  const json = await response.json();
   if (json.error) {
     throw new Error(json.error.message || 'Błąd RPC');
   }
   return json.result;
 }
 
-async function fetchBógPricePln() {
-  const res = await fetch(PRICE_API_URL);
-  if (!res.ok) {
-    throw new Error('Błąd pobierania ceny');
-  }
-  const data = await res.json();
-  const pln = Number(data?.bitcoin?.pln);
-  if (!Number.isFinite(pln) || pln <= 0) {
-    throw new Error('Brak poprawnej ceny PLN');
+async function fetchBogPricePln() {
+  const response = await fetch(PRICE_API_URL);
+  const data = await response.json();
+  const pln = data?.bitcoin?.pln;
+  if (typeof pln !== 'number') {
+    throw new Error('Brak kursu PLN');
   }
   return pln;
 }
-
 export default function App() {
-  const [activeAddress, setActiveAddress] = useState(null);
-  const [booting, setBooting] = useState(true);
-  const [tab, setTab] = useState('Portfel'); // Portfel | Tokeny | Historia | Ustawienia
-  const [balanceNum, setBalanceNum] = useState(0);
-  const [balanceBóg, setBalanceBóg] = useState('0.00');
+  const [activeAddress, setActiveAddress] = useState('');
+  const [balanceBog, setBalanceBog] = useState('0.00');
   const [pricePln, setPricePln] = useState(null);
-  const [loadingTopUp, setLoadingTopUp] = useState(false);
   const [txHistory, setTxHistory] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [booting, setBooting] = useState(true);
   const [recoverModalVisible, setRecoverModalVisible] = useState(false);
   const [recoverInput, setRecoverInput] = useState('');
 
@@ -113,10 +100,9 @@ export default function App() {
       }
     })();
   }, []);
-
   const refreshPrice = useCallback(async () => {
     try {
-      const pln = await fetchBógPricePln();
+      const pln = await fetchBogPricePln();
       setPricePln(pln);
     } catch {
       // Zachowaj ostatnią pobraną cenę PLN
@@ -131,53 +117,46 @@ export default function App() {
       const whole = wei / 1000000000000000000n;
       const frac = ((wei % 1000000000000000000n) * 100n) / 1000000000000000000n;
       const numeric = Number(whole) + Number(frac) / 100;
-      setBalanceNum(numeric);
-      setBalanceBóg(`${whole.toString()}.${frac.toString().padStart(2, '0')}`);
+      setBalanceBog(`${whole.toString()}.${frac.toString().padStart(2, '0')}`);
+      return numeric;
     } catch {
-      // Zachowaj ostatnie saldo przy chwilowym błędzie sieci
+      return null;
     }
   }, []);
-
   useEffect(() => {
     refreshPrice();
-    const timer = setInterval(refreshPrice, 30000);
-    return () => clearInterval(timer);
-  }, [refreshPrice]);
-
-  useEffect(() => {
     if (activeAddress) {
       refreshBalance(activeAddress);
     }
-  }, [activeAddress, refreshBalance]);
-
-  const saveWalletAddress = async (addr) => {
-    const normalized = addr.trim();
-    if (!isValidAddress(normalized)) {
-      Alert.alert('Błąd', 'Podaj prawidłowy adres 0x (40 znaków hex).');
-      return;
-    }
-    await AsyncStorage.setItem(STORAGE_KEY_ADDRESS, normalized);
-    setActiveAddress(normalized);
-    setTxHistory([]);
-    setTab('Portfel');
-  };
+  }, [activeAddress, refreshPrice, refreshBalance]);
 
   const handleCreateWallet = async () => {
-    const fresh = generateRandomAddress();
-    await saveWalletAddress(fresh);
+    const nextAddr = generateRandomAddress();
+    await AsyncStorage.setItem(STORAGE_KEY_ADDRESS, nextAddr);
+    setActiveAddress(nextAddr);
+    setTxHistory((prev) => [
+      { id: `${Date.now()}`, type: 'CREATE', address: nextAddr },
+      ...prev,
+    ]);
   };
-
   const handleRecoverWallet = async () => {
-    await saveWalletAddress(recoverInput);
+    const trimmed = recoverInput.trim();
+    if (!isValidAddress(trimmed)) {
+      Alert.alert('Błąd', 'Podaj poprawny adres 0x (40 znaków hex).');
+      return;
+    }
+    await AsyncStorage.setItem(STORAGE_KEY_ADDRESS, trimmed);
+    setActiveAddress(trimmed);
     setRecoverInput('');
     setRecoverModalVisible(false);
+    await refreshBalance(trimmed);
   };
 
   const handleTopUp = async () => {
-    if (!activeAddress || loadingTopUp) return;
-    setLoadingTopUp(true);
+    if (!activeAddress) return;
+    setLoading(true);
     try {
-      const txHash = await rpcCall('eth_sendTransaction', [
+      const hash = await rpcCall('eth_sendTransaction', [
         {
           from: FAUCET_FROM,
           to: activeAddress,
@@ -185,362 +164,124 @@ export default function App() {
         },
       ]);
       setTxHistory((prev) => [
-        {
-          id: `${Date.now()}`,
-          type: 'DOŁADUJ',
-          to: activeAddress,
-          hash: String(txHash || 'OK'),
-          time: new Date().toLocaleTimeString(),
-        },
+        { id: `${Date.now()}`, type: 'TOP_UP', hash: hash || 'ok' },
         ...prev,
       ]);
       await refreshBalance(activeAddress);
-      Alert.alert('Doładowano', `Transakcja wysłana:\n${String(txHash)}`);
     } catch (err) {
-      Alert.alert('Błąd DOŁADUJ', err?.message || 'Nie udało się wykonać żądania.');
+      Alert.alert('RPC', err.message || 'Nie udało się wysłać transakcji');
     } finally {
-      setLoadingTopUp(false);
+      setLoading(false);
     }
   };
-
   if (booting) {
     return (
-      <SafeAreaView style={styles.centered}>
-        <ActivityIndicator color={COLORS.yellow} size="large" />
-      </SafeAreaView>
-    );
-  }
-
-  if (!activeAddress) {
-    return (
       <SafeAreaView style={styles.container}>
-        <View style={styles.splashContent}>
-          <View style={styles.logoBox}>
-            <Text style={styles.logoSub}>Denis Sitarz</Text>
-            <Text style={styles.logoMain}>BÓG</Text>
-            <Text style={styles.logoWallet}>WALLET</Text>
-            <Text style={styles.logoFooter}>Piesek Kojotek</Text>
-          </View>
-
-          <TouchableOpacity style={styles.primaryBtn} onPress={handleCreateWallet}>
-            <Text style={styles.primaryBtnText}>NOWY PORTFEL</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={styles.secondaryBtn}
-            onPress={() => setRecoverModalVisible(true)}
-          >
-            <Text style={styles.secondaryBtnText}>ODZYSKAJ PORTFEL</Text>
-          </TouchableOpacity>
-        </View>
-
-        <Modal visible={recoverModalVisible} transparent animationType="fade">
-          <View style={styles.modalBackdrop}>
-            <View style={styles.modalCard}>
-              <Text style={styles.modalTitle}>ODZYSKAJ PORTFEL</Text>
-              <TextInput
-                style={styles.input}
-                placeholder="0x..."
-                placeholderTextColor="#777"
-                value={recoverInput}
-                onChangeText={setRecoverInput}
-                autoCapitalize="none"
-              />
-              <TouchableOpacity style={styles.primaryBtn} onPress={handleRecoverWallet}>
-                <Text style={styles.primaryBtnText}>ZATWIERDŹ ADRES</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={styles.secondaryBtn}
-                onPress={() => setRecoverModalVisible(false)}
-              >
-                <Text style={styles.secondaryBtnText}>ANULUJ</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </Modal>
+        <ActivityIndicator color={COLORS.yellow} />
       </SafeAreaView>
     );
   }
-
-  const totalPln = pricePln !== null ? balanceNum * pricePln : null;
 
   return (
     <SafeAreaView style={styles.container}>
-      <View style={styles.topHeader}>
-        <Text style={styles.headerTitle}>Denis Sitarz</Text>
-        <Text style={styles.headerBadge}>BÓG • Chain ID {NETWORK_CONFIG.chainId}</Text>
-      </View>
+      <ScrollView contentContainerStyle={styles.content}>
+        <Text style={styles.title}>{NETWORK_CONFIG.networkName}</Text>
+        <View style={styles.card}>
+          <Text style={styles.muted}>Adres aktywny</Text>
+          <Text style={styles.mono}>{activeAddress || 'Brak portfela'}</Text>
+          <Text style={styles.balance}>
+            {balanceBog} {NETWORK_CONFIG.symbol}
+          </Text>
+          <Text style={styles.muted}>
+            BTC ref: {formatPln(pricePln)} · {PRICE_SOURCE_URL}
+          </Text>
+        </View>
+        <View style={styles.row}>
+          <TouchableOpacity style={styles.btn} onPress={handleCreateWallet}>
+            <Text style={styles.btnText}>Nowy</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.btn}
+            onPress={() => setRecoverModalVisible(true)}
+          >
+            <Text style={styles.btnText}>Przywróć</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.btn}
+            onPress={handleTopUp}
+            disabled={loading || !activeAddress}
+          >
+            <Text style={styles.btnText}>{loading ? '...' : 'Doładuj'}</Text>
+          </TouchableOpacity>
+        </View>
 
-      <ScrollView contentContainerStyle={styles.scrollBody}>
-        {tab === 'Portfel' && (
-          <>
-            <View style={styles.balanceCard}>
-              <Text style={styles.mutedLabel}>AKTYWNY ADRES PORTFELA</Text>
-              <Text style={styles.addressText} numberOfLines={1}>
-                {activeAddress}
-              </Text>
-
-              <Text style={styles.balanceBig}>{formatPln(totalPln)}</Text>
-              <Text style={styles.balanceBógLine}>{balanceBóg} BÓG</Text>
-              <Text style={styles.mutedSub}>Cena BÓG: {formatPln(pricePln)}</Text>
-            </View>
-
-            <View style={styles.actionsGrid}>
-              <TouchableOpacity
-                style={styles.actionBtn}
-                onPress={() => Alert.alert('Wyślij', 'Moduł wysyłki BÓG')}
-              >
-                <Text style={styles.actionText}>Wyślij</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={styles.actionBtn}
-                onPress={() => Alert.alert('Adres odbioru', activeAddress)}
-              >
-                <Text style={styles.actionText}>Odbierz</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={styles.actionBtn}
-                onPress={() => Alert.alert('Wymień', 'Moduł wymiany')}
-              >
-                <Text style={styles.actionText}>Wymień</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.actionBtn, styles.actionBtnHighlight]}
-                onPress={handleTopUp}
-                disabled={loadingTopUp}
-              >
-                {loadingTopUp ? (
-                  <ActivityIndicator color={COLORS.bg} />
-                ) : (
-                  <Text style={styles.actionTextDark}>DOŁADUJ</Text>
-                )}
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={styles.actionBtn}
-                onPress={() => Alert.alert('Stwórz token', 'Moduł tworzenia tokena')}
-              >
-                <Text style={styles.actionText}>Stwórz token</Text>
-              </TouchableOpacity>
-            </View>
-
-            <View style={styles.nativeCard}>
-              <Text style={styles.sectionTitle}>TWÓJ NATYWNY TOKEN</Text>
-              <View style={styles.nativeRow}>
-                <View style={styles.tokenCoin}>
-                  <Text style={styles.tokenCoinText}>BÓG</Text>
-                </View>
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.tokenName}>BÓG</Text>
-                  <Text style={styles.mutedSub}>Cena: {formatPln(pricePln)}</Text>
-                </View>
-                <View style={{ alignItems: 'flex-end' }}>
-                  <Text style={styles.tokenAmount}>{balanceBóg} BÓG</Text>
-                  <Text style={styles.mutedSub}>{formatPln(totalPln)}</Text>
-                </View>
-              </View>
-            </View>
-          </>
-        )}
-
-        {tab === 'Tokeny' && (
-          <View style={styles.card}>
-            <Text style={styles.sectionTitle}>TOKENY</Text>
-            <Text style={styles.tokenName}>BÓG — {balanceBóg}</Text>
-            <Text style={styles.mutedSub}>Cena BÓG: {formatPln(pricePln)}</Text>
+        {txHistory.map((item) => (
+          <View key={item.id} style={styles.txItem}>
+            <Text style={styles.mono}>
+              {item.type}: {item.hash || item.address}
+            </Text>
           </View>
-        )}
-
-        {tab === 'Historia' && (
-          <View style={styles.card}>
-            <Text style={styles.sectionTitle}>HISTORIA</Text>
-            {txHistory.length === 0 ? (
-              <Text style={styles.mutedSub}>Brak zapisanych transakcji w tej sesji.</Text>
-            ) : (
-              txHistory.map((item) => (
-                <View key={item.id} style={styles.txRow}>
-                  <Text style={styles.tokenName}>
-                    {item.type} • {item.time}
-                  </Text>
-                  <Text style={styles.mutedSub} numberOfLines={1}>
-                    Do: {item.to}
-                  </Text>
-                  <Text style={styles.mutedSub} numberOfLines={1}>
-                    Hash: {item.hash}
-                  </Text>
-                </View>
-              ))
-            )}
-          </View>
-        )}
-
-        {tab === 'Ustawienia' && (
-          <View style={styles.card}>
-            <Text style={styles.sectionTitle}>STAŁA KONFIGURACJA SIECI</Text>
-            <Text style={styles.configLine}>Nazwa: {NETWORK_CONFIG.networkName}</Text>
-            <Text style={styles.configLine}>Symbol: {NETWORK_CONFIG.symbol}</Text>
-            <Text style={styles.configLine}>RPC: {NETWORK_CONFIG.rpcUrl}</Text>
-            <Text style={styles.configLine}>Chain ID: {NETWORK_CONFIG.chainId}</Text>
-            <Text style={styles.mutedSub}>Źródło cen: {PRICE_SOURCE_URL}</Text>
-
-            <TouchableOpacity
-              style={[styles.secondaryBtn, { marginTop: 18 }]}
-              onPress={async () => {
-                await AsyncStorage.removeItem(STORAGE_KEY_ADDRESS);
-                setActiveAddress(null);
-              }}
-            >
-              <Text style={styles.secondaryBtnText}>WYLOGUJ / ZMIEŃ PORTFEL</Text>
-            </TouchableOpacity>
-          </View>
-        )}
+        ))}
       </ScrollView>
 
-      <View style={styles.bottomNav}>
-        {['Portfel', 'Tokeny', 'Historia', 'Ustawienia'].map((item) => {
-          const active = tab === item;
-          return (
-            <TouchableOpacity key={item} onPress={() => setTab(item)} style={styles.navItem}>
-              <Text style={[styles.navText, active && styles.navTextActive]}>{item}</Text>
+      <Modal visible={recoverModalVisible} transparent animationType="slide">
+        <View style={styles.modalBackdrop}>
+          <View style={styles.card}>
+            <TextInput
+              style={styles.input}
+              value={recoverInput}
+              onChangeText={setRecoverInput}
+              placeholder="0x..."
+              placeholderTextColor={COLORS.textMuted}
+              autoCapitalize="none"
+            />
+            <TouchableOpacity style={styles.btn} onPress={handleRecoverWallet}>
+              <Text style={styles.btnText}>Zapisz adres</Text>
             </TouchableOpacity>
-          );
-        })}
-      </View>
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
-
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: COLORS.bg },
-  centered: { flex: 1, backgroundColor: COLORS.bg, justifyContent: 'center', alignItems: 'center' },
-  splashContent: { flex: 1, justifyContent: 'center', padding: 24 },
-  logoBox: {
-    alignItems: 'center',
-    paddingVertical: 32,
-    marginBottom: 32,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    borderRadius: 20,
-    backgroundColor: COLORS.yellowSoft,
-  },
-  logoSub: { color: COLORS.yellow, fontSize: 22, fontWeight: '700' },
-  logoMain: { color: COLORS.yellow, fontSize: 54, fontWeight: '900', letterSpacing: 2 },
-  logoWallet: { color: COLORS.yellow, fontSize: 30, fontWeight: '800' },
-  logoFooter: { color: COLORS.yellow, fontSize: 18, fontWeight: '700', marginTop: 6 },
-  primaryBtn: {
-    backgroundColor: COLORS.yellow,
-    paddingVertical: 16,
-    borderRadius: 999,
-    alignItems: 'center',
-    marginBottom: 14,
-  },
-  primaryBtnText: { color: COLORS.bg, fontWeight: '900', fontSize: 16, letterSpacing: 1 },
-  secondaryBtn: {
-    borderWidth: 2,
-    borderColor: COLORS.yellow,
-    paddingVertical: 15,
-    borderRadius: 999,
-    alignItems: 'center',
-  },
-  secondaryBtnText: { color: COLORS.yellow, fontWeight: '800', fontSize: 15, letterSpacing: 1 },
-  topHeader: {
-    paddingHorizontal: 18,
-    paddingVertical: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: '#222',
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-  headerTitle: { color: COLORS.yellow, fontSize: 18, fontWeight: '800' },
-  headerBadge: { color: COLORS.textMuted, fontSize: 12 },
-  scrollBody: { padding: 16, gap: 16 },
-  balanceCard: {
-    backgroundColor: COLORS.card,
-    borderWidth: 1,
-    borderColor: COLORS.yellow,
-    borderRadius: 18,
-    padding: 18,
-  },
-  mutedLabel: { color: COLORS.textMuted, fontSize: 11, letterSpacing: 1 },
-  addressText: { color: COLORS.yellow, fontSize: 13, marginTop: 4, marginBottom: 14 },
-  balanceBig: { color: COLORS.yellow, fontSize: 34, fontWeight: '900' },
-  balanceBógLine: { color: '#FFF', fontSize: 18, fontWeight: '800', marginTop: 4 },
-  mutedSub: { color: COLORS.textMuted, fontSize: 13, marginTop: 4 },
-  actionsGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
-  actionBtn: {
-    width: '48%',
-    borderWidth: 1.5,
-    borderColor: COLORS.yellow,
-    borderRadius: 999,
-    paddingVertical: 13,
-    alignItems: 'center',
-    backgroundColor: COLORS.card,
-  },
-  actionBtnHighlight: { backgroundColor: COLORS.yellow },
-  actionText: { color: COLORS.yellow, fontWeight: '700' },
-  actionTextDark: { color: COLORS.bg, fontWeight: '900' },
-  nativeCard: {
-    backgroundColor: COLORS.card,
-    borderWidth: 1,
-    borderColor: COLORS.yellow,
-    borderRadius: 18,
-    padding: 16,
-  },
-  sectionTitle: { color: COLORS.yellow, fontSize: 13, fontWeight: '800', marginBottom: 10 },
-  nativeRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
-  tokenCoin: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
-    backgroundColor: COLORS.yellowSoft,
-    borderWidth: 1.5,
-    borderColor: COLORS.yellow,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  tokenCoinText: { color: COLORS.yellow, fontWeight: '900', fontSize: 13 },
-  tokenName: { color: '#FFF', fontWeight: '800', fontSize: 15 },
-  tokenAmount: { color: COLORS.yellow, fontWeight: '800', fontSize: 15 },
+  content: { padding: 16, gap: 12 },
+  title: { color: COLORS.yellow, fontSize: 22, fontWeight: '700' },
   card: {
     backgroundColor: COLORS.card,
+    borderColor: COLORS.border,
     borderWidth: 1,
-    borderColor: COLORS.yellow,
-    borderRadius: 18,
-    padding: 18,
+    borderRadius: 12,
+    padding: 16,
     gap: 8,
   },
-  configLine: { color: COLORS.yellow, fontSize: 14 },
-  txRow: { paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: '#222' },
-  bottomNav: {
-    flexDirection: 'row',
-    borderTopWidth: 1,
-    borderTopColor: '#222',
-    backgroundColor: COLORS.bg,
-    paddingVertical: 10,
+  balance: { color: COLORS.yellow, fontSize: 28, fontWeight: '700' },
+  muted: { color: COLORS.textMuted, fontSize: 12 },
+  mono: { color: '#FFFFFF', fontSize: 12 },
+  row: { flexDirection: 'row', gap: 8 },
+  btn: {
+    flex: 1,
+    backgroundColor: COLORS.yellowSoft,
+    borderColor: COLORS.border,
+    borderWidth: 1,
+    borderRadius: 8,
+    padding: 12,
+    alignItems: 'center',
   },
-  navItem: { flex: 1, alignItems: 'center' },
-  navText: { color: COLORS.textMuted, fontSize: 12, fontWeight: '600' },
-  navTextActive: { color: COLORS.yellow, fontWeight: '800' },
+  btnText: { color: COLORS.yellow, fontWeight: '700' },
+  txItem: { backgroundColor: COLORS.card, padding: 10, borderRadius: 8 },
   modalBackdrop: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.85)',
     justifyContent: 'center',
-    padding: 20,
+    padding: 16,
+    backgroundColor: 'rgba(0,0,0,0.8)',
   },
-  modalCard: {
-    backgroundColor: COLORS.card,
-    borderWidth: 1.5,
-    borderColor: COLORS.yellow,
-    borderRadius: 18,
-    padding: 20,
-  },
-  modalTitle: { color: COLORS.yellow, fontSize: 18, fontWeight: '900', marginBottom: 14 },
   input: {
+    color: '#FFFFFF',
+    borderColor: COLORS.border,
     borderWidth: 1,
-    borderColor: COLORS.yellow,
-    borderRadius: 12,
-    padding: 12,
-    color: '#FFF',
-    marginBottom: 14,
+    borderRadius: 8,
+    padding: 10,
   },
 });
