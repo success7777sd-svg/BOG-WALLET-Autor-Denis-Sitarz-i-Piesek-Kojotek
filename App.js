@@ -1,3 +1,4 @@
+import 'react-native-get-random-values';
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   SafeAreaView,
@@ -14,33 +15,46 @@ import {
   Share,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { Wallet, parseEther, formatEther } from 'ethers';
 
 let ImagePickerModule = null;
 try {
-  // Opcjonalne ładowanie w środowiskach Expo Snack bez twardego błędu
   ImagePickerModule = require('expo-image-picker');
 } catch {
   ImagePickerModule = null;
 }
-const NETWORK_CONFIG = {
+
+let ClipboardModule = null;
+try {
+  ClipboardModule = require('expo-clipboard');
+} catch {
+  ClipboardModule = null;
+}
+
+const TOP_UP_AMOUNT_BOG = '100';
+const TOP_UP_VALUE_HEX = `0x${parseEther(TOP_UP_AMOUNT_BOG).toString(16)}`;
+
+const DEFAULT_NETWORK_CONFIG = {
   networkName: 'Denis Sitarz',
   symbol: 'BÓG',
   rpcUrl: 'https://ethereum-638g.onrender.com',
   chainId: 1337,
+  faucetFrom: '0x71562b71999873db5b286df957af199ec94617f7',
+  topUpValueHex: TOP_UP_VALUE_HEX,
 };
 
-const PRICE_SOURCE_URL = 'https://www.coingecko.com/pl/waluty/bitcoin';
 const PRICE_API_URL =
   'https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=pln';
 
-const FAUCET_FROM = '0x71562b71999873db5b286df957af199ec94617f7';
-const TOP_UP_VALUE_HEX = '0x56bc75e2d63100000';
-
 const STORAGE_KEYS = {
   address: '@bog_wallet_active_address',
+  mnemonic: '@bog_wallet_mnemonic_v1',
+  privateKey: '@bog_wallet_private_key_v1',
   tokens: '@bog_wallet_custom_tokens_v1',
   txs: '@bog_wallet_tx_history_v1',
+  settings: '@bog_wallet_network_settings_v1',
 };
+
 const COLORS = {
   bg: '#050505',
   card: '#0E0E0E',
@@ -49,20 +63,10 @@ const COLORS = {
   yellowSoft: 'rgba(255, 230, 0, 0.16)',
   textMuted: '#B8B28A',
   border: '#FFE600',
-  ok: '#38D996',
-  danger: '#FF6B6B',
 };
+
 function isValidAddress(addr) {
   return /^0x[a-fA-F0-9]{40}$/.test((addr || '').trim());
-}
-
-function generateRandomAddress() {
-  const chars = '0123456789abcdef';
-  let out = '0x';
-  for (let i = 0; i < 40; i += 1) {
-    out += chars[Math.floor(Math.random() * chars.length)];
-  }
-  return out;
 }
 
 function parsePositiveNumber(raw) {
@@ -78,13 +82,29 @@ function formatPln(value) {
     maximumFractionDigits: 2,
   })} PLN`;
 }
-async function rpcCall(method, params = []) {
-  const response = await fetch(NETWORK_CONFIG.rpcUrl, {
+
+async function copySecretValue(label, value) {
+  if (!value) {
+    Alert.alert('Brak danych', `Nie zapisano wartości: ${label}.`);
+    return;
+  }
+  try {
+    if (ClipboardModule?.setStringAsync) {
+      await ClipboardModule.setStringAsync(value);
+      Alert.alert('Skopiowano', `Skopiowano ${label} do schowka.`);
+      return;
+    }
+  } catch {}
+  await Share.share({ message: value, title: label });
+}
+
+async function rpcCall(rpcUrl, method, params = []) {
+  const response = await fetch(rpcUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       jsonrpc: '2.0',
-      id: Date.now(),
+      id: 1,
       method,
       params,
     }),
@@ -105,15 +125,24 @@ async function fetchBtcPricePln() {
   }
   return pln;
 }
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState('wallet'); // wallet | tokens | create | tx
-  const [activeAddress, setActiveAddress] = useState('');
+  const [settings, setSettings] = useState(DEFAULT_NETWORK_CONFIG);
+  const [draftSettings, setDraftSettings] = useState(DEFAULT_NETWORK_CONFIG);
+  const [screen, setScreen] = useState('main'); // 'main' | 'network' | 'recovery'
+
+  const [activeTab, setActiveTab] = useState('wallet');
+  const [activeAddress, setActiveAddress] = useState(''); // zawsze wylogowany po starcie
+  const [savedMnemonic, setSavedMnemonic] = useState('');
+  const [savedPrivateKey, setSavedPrivateKey] = useState('');
+
   const [balanceBog, setBalanceBog] = useState('0.00');
   const [pricePln, setPricePln] = useState(null);
   const [tokens, setTokens] = useState([]);
   const [txHistory, setTxHistory] = useState([]);
   const [loading, setLoading] = useState(false);
   const [booting, setBooting] = useState(true);
+
   const [tokenName, setTokenName] = useState('');
   const [tokenSymbol, setTokenSymbol] = useState('');
   const [tokenPrice, setTokenPrice] = useState('1.00');
@@ -122,13 +151,14 @@ export default function App() {
 
   const [recoverModalVisible, setRecoverModalVisible] = useState(false);
   const [recoverInput, setRecoverInput] = useState('');
+  const [recoverType, setRecoverType] = useState('mnemonic');
 
   const [receiveModalVisible, setReceiveModalVisible] = useState(false);
-
   const [sendModalVisible, setSendModalVisible] = useState(false);
   const [sendAssetId, setSendAssetId] = useState('NATIVE');
   const [sendTo, setSendTo] = useState('');
   const [sendAmount, setSendAmount] = useState('');
+
   const appendTx = useCallback(async (entry) => {
     setTxHistory((prev) => {
       const next = [entry, ...prev].slice(0, 50);
@@ -140,104 +170,221 @@ export default function App() {
   useEffect(() => {
     (async () => {
       try {
-        const [savedAddr, savedTokens, savedTxs] = await Promise.all([
-          AsyncStorage.getItem(STORAGE_KEYS.address),
+        const [mnem, pk, savedTokens, savedTxs, savedSettings] = await Promise.all([
+          AsyncStorage.getItem(STORAGE_KEYS.mnemonic),
+          AsyncStorage.getItem(STORAGE_KEYS.privateKey),
           AsyncStorage.getItem(STORAGE_KEYS.tokens),
           AsyncStorage.getItem(STORAGE_KEYS.txs),
+          AsyncStorage.getItem(STORAGE_KEYS.settings),
         ]);
-        if (savedAddr && isValidAddress(savedAddr)) setActiveAddress(savedAddr);
+        if (mnem) setSavedMnemonic(mnem);
+        if (pk) setSavedPrivateKey(pk);
         if (savedTokens) setTokens(JSON.parse(savedTokens));
         if (savedTxs) setTxHistory(JSON.parse(savedTxs));
+        if (savedSettings) {
+          const parsed = { ...DEFAULT_NETWORK_CONFIG, ...JSON.parse(savedSettings) };
+          setSettings(parsed);
+          setDraftSettings(parsed);
+        }
       } catch {
-        // Ignoruj uszkodzony wpis lokalny
       } finally {
+        setActiveAddress('');
         setBooting(false);
       }
     })();
   }, []);
+
   const refreshPrice = useCallback(async () => {
     try {
       const pln = await fetchBtcPricePln();
       setPricePln(pln);
-    } catch {
-      // Zachowaj ostatnią cenę
-    }
+    } catch {}
   }, []);
 
-  const refreshBalance = useCallback(async (addr) => {
-    if (!addr || !isValidAddress(addr)) return;
-    try {
-      const hexBal = await rpcCall('eth_getBalance', [addr, 'latest']);
-      const wei = BigInt(hexBal || '0x0');
-      const whole = wei / 1000000000000000000n;
-      const frac = ((wei % 1000000000000000000n) * 100n) / 1000000000000000000n;
-      setBalanceBog(`${whole.toString()}.${frac.toString().padStart(2, '0')}`);
-    } catch {
-      // Zachowaj bieżące saldo przy braku połączenia RPC
-    }
-  }, []);
+  const refreshBalance = useCallback(
+    async (addr) => {
+      if (!addr || !isValidAddress(addr)) return;
+      try {
+        const hexBal = await rpcCall(settings.rpcUrl, 'eth_getBalance', [addr, 'latest']);
+        const wei = BigInt(hexBal || '0x0');
+        const formatted = Number(formatEther(wei));
+        setBalanceBog(
+          Number.isFinite(formatted)
+            ? formatted.toLocaleString('pl-PL', {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 4,
+              })
+            : '0.00'
+        );
+      } catch {}
+    },
+    [settings.rpcUrl]
+  );
 
   useEffect(() => {
     refreshPrice();
     if (activeAddress) refreshBalance(activeAddress);
   }, [activeAddress, refreshPrice, refreshBalance]);
+
+  const handleSaveSettings = async () => {
+    const cleanRpc = (draftSettings.rpcUrl || '').trim();
+    const parsedChainId = Number(String(draftSettings.chainId || '').trim());
+    const cleanFaucet = (draftSettings.faucetFrom || '').trim();
+    const cleanTopUpHex = (draftSettings.topUpValueHex || '').trim();
+
+    if (!cleanRpc.startsWith('http')) {
+      Alert.alert('Błąd', 'Podaj poprawny adres RPC (http/https).');
+      return;
+    }
+    if (!Number.isInteger(parsedChainId) || parsedChainId <= 0) {
+      Alert.alert('Błąd', 'Chain ID musi być dodatnią liczbą całkowitą.');
+      return;
+    }
+    if (cleanFaucet && !isValidAddress(cleanFaucet)) {
+      Alert.alert('Błąd', 'Adres faucetu musi być poprawnym adresem 0x.');
+      return;
+    }
+
+    const nextSettings = {
+      networkName:
+        (draftSettings.networkName || '').trim() || DEFAULT_NETWORK_CONFIG.networkName,
+      symbol:
+        (draftSettings.symbol || '').trim().toUpperCase() || DEFAULT_NETWORK_CONFIG.symbol,
+      rpcUrl: cleanRpc,
+      chainId: parsedChainId,
+      faucetFrom: cleanFaucet || DEFAULT_NETWORK_CONFIG.faucetFrom,
+      topUpValueHex: cleanTopUpHex || TOP_UP_VALUE_HEX,
+    };
+
+    setSettings(nextSettings);
+    setDraftSettings(nextSettings);
+    await AsyncStorage.setItem(STORAGE_KEYS.settings, JSON.stringify(nextSettings));
+    setScreen('main');
+    if (activeAddress) refreshBalance(activeAddress);
+    Alert.alert('Zapisano', 'Parametry sieci zostały zaktualizowane.');
+  };
+
+  const handleResetSettings = async () => {
+    setSettings(DEFAULT_NETWORK_CONFIG);
+    setDraftSettings(DEFAULT_NETWORK_CONFIG);
+    await AsyncStorage.setItem(STORAGE_KEYS.settings, JSON.stringify(DEFAULT_NETWORK_CONFIG));
+    Alert.alert('Przywrócono', 'Ustawiono domyślne parametry sieci.');
+  };
+
   const handleCreateWallet = async () => {
-    const nextAddr = generateRandomAddress();
-    await AsyncStorage.setItem(STORAGE_KEYS.address, nextAddr);
-    setActiveAddress(nextAddr);
-    await appendTx({
-      id: `${Date.now()}`,
-      type: 'CREATE_WALLET',
-      summary: `Nowy adres: ${nextAddr}`,
-    });
+    try {
+      const newWallet = Wallet.createRandom();
+      const nextAddr = newWallet.address;
+      const phrase = newWallet.mnemonic?.phrase || '';
+      const pk = newWallet.privateKey || '';
+
+      await Promise.all([
+        AsyncStorage.setItem(STORAGE_KEYS.address, nextAddr),
+        AsyncStorage.setItem(STORAGE_KEYS.mnemonic, phrase),
+        AsyncStorage.setItem(STORAGE_KEYS.privateKey, pk),
+      ]);
+
+      setActiveAddress(nextAddr);
+      setSavedMnemonic(phrase);
+      setSavedPrivateKey(pk);
+      setScreen('main');
+      setActiveTab('wallet');
+
+      await appendTx({
+        id: `${Date.now()}`,
+        type: 'CREATE_WALLET',
+        summary: `Nowy portfel EVM: ${nextAddr}`,
+      });
+
+      Alert.alert(
+        'Utworzono portfel',
+        `Adres: ${nextAddr}\n\nMnemonik i klucz prywatny zapisano w sekcji Recovery.`
+      );
+    } catch {
+      Alert.alert('Błąd', 'Nie udało się utworzyć portfela.');
+    }
   };
 
   const handleRecoverWallet = async () => {
     const trimmed = recoverInput.trim();
-    if (!isValidAddress(trimmed)) {
-      Alert.alert('Błąd', 'Podaj poprawny adres 0x (40 znaków hex).');
+    if (!trimmed) {
+      Alert.alert('Błąd', 'Pole nie może być puste.');
       return;
     }
-    await AsyncStorage.setItem(STORAGE_KEYS.address, trimmed);
-    setActiveAddress(trimmed);
-    setRecoverInput('');
-    setRecoverModalVisible(false);
-    await refreshBalance(trimmed);
+    try {
+      const isMnemonic = recoverType === 'mnemonic';
+      const recoveredWallet = isMnemonic
+        ? Wallet.fromPhrase(trimmed)
+        : new Wallet(trimmed.startsWith('0x') ? trimmed : `0x${trimmed}`);
+
+      const nextAddr = recoveredWallet.address;
+      const phrase = isMnemonic ? trimmed : recoveredWallet.mnemonic?.phrase || '';
+      const pk = recoveredWallet.privateKey || '';
+
+      await Promise.all([
+        AsyncStorage.setItem(STORAGE_KEYS.address, nextAddr),
+        AsyncStorage.setItem(STORAGE_KEYS.mnemonic, phrase),
+        AsyncStorage.setItem(STORAGE_KEYS.privateKey, pk),
+      ]);
+
+      setActiveAddress(nextAddr);
+      setSavedMnemonic(phrase);
+      setSavedPrivateKey(pk);
+      setRecoverInput('');
+      setRecoverModalVisible(false);
+      setScreen('main');
+      await refreshBalance(nextAddr);
+      await appendTx({
+        id: `${Date.now()}`,
+        type: 'RECOVER_WALLET',
+        summary: `Odzyskano portfel: ${nextAddr}`,
+      });
+      Alert.alert('Sukces', `Odzyskano adres: ${nextAddr}`);
+    } catch (err) {
+      Alert.alert('Błąd', `Nieprawidłowe dane odzyskiwania: ${err.message}`);
+    }
   };
 
   const handleTopUp = async () => {
-    if (!activeAddress) {
+    const targetAddress = (activeAddress || '').trim();
+    if (!isValidAddress(targetAddress)) {
       Alert.alert('Brak adresu', 'Najpierw utwórz lub przywróć portfel.');
       return;
     }
     setLoading(true);
     try {
-      const hash = await rpcCall('eth_sendTransaction', [
-        { from: FAUCET_FROM, to: activeAddress, value: TOP_UP_VALUE_HEX },
+      const hash = await rpcCall(settings.rpcUrl, 'eth_sendTransaction', [
+        {
+          from: settings.faucetFrom,
+          to: targetAddress,
+          value: TOP_UP_VALUE_HEX,
+        },
       ]);
       await appendTx({
         id: `${Date.now()}`,
         type: 'TOP_UP',
-        summary: `Doładowanie ${NETWORK_CONFIG.symbol} (${hash || 'ok'})`,
+        summary: `Doładowano ${TOP_UP_AMOUNT_BOG} ${settings.symbol} → ${targetAddress} (${hash || 'ok'})`,
       });
-      await refreshBalance(activeAddress);
+      await refreshBalance(targetAddress);
+      Alert.alert(
+        'Doładowano',
+        `Wysłano ${TOP_UP_AMOUNT_BOG} ${settings.symbol} na ${targetAddress}`
+      );
     } catch (err) {
       Alert.alert('RPC', err.message || 'Nie udało się doładować portfela.');
     } finally {
       setLoading(false);
     }
   };
+
   const handlePickLogo = async () => {
     if (!ImagePickerModule?.launchImageLibraryAsync) {
-      Alert.alert(
-        'Logo',
-        'Moduł galerii nie jest dostępny — wklej link lub URI obrazka w polu Logo.'
-      );
+      Alert.alert('Logo', 'Moduł galerii nie jest dostępny.');
       return;
     }
     const perm = await ImagePickerModule.requestMediaLibraryPermissionsAsync();
     if (!perm.granted) {
-      Alert.alert('Uprawnienia', 'Zezwól na dostęp do galerii, aby dodać logo.');
+      Alert.alert('Uprawnienia', 'Zezwól na dostęp do galerii.');
       return;
     }
     const res = await ImagePickerModule.launchImageLibraryAsync({
@@ -284,10 +431,11 @@ export default function App() {
     setTokenLogoUri('');
     setActiveTab('tokens');
   };
+
   const handleShareAddress = async () => {
     if (!activeAddress) return;
     await Share.share({
-      message: `Sieć ${NETWORK_CONFIG.networkName} (${NETWORK_CONFIG.symbol}) — adres odbioru: ${activeAddress}`,
+      message: `Sieć ${settings.networkName} (${settings.symbol}) — adres odbioru: ${activeAddress}`,
     });
   };
 
@@ -300,25 +448,35 @@ export default function App() {
 
   const handleSendTransfer = async () => {
     const to = sendTo.trim();
-    const amount = parsePositiveNumber(sendAmount);
+    const normalizedAmount = String(sendAmount || '').replace(',', '.').trim();
+    const amount = parsePositiveNumber(normalizedAmount);
+
     if (!isValidAddress(to) || !amount) {
       Alert.alert('Błąd', 'Podaj poprawny adres odbiorcy 0x i kwotę > 0.');
       return;
     }
+
     if (sendAssetId === 'NATIVE') {
+      const fromAddr = (activeAddress || '').trim();
+      if (!isValidAddress(fromAddr)) {
+        Alert.alert('Brak adresu', 'Najpierw utwórz lub przywróć portfel.');
+        return;
+      }
       setLoading(true);
       try {
-        const wei = BigInt(Math.round(amount * 1e6)) * 1000000000000n;
-        const hash = await rpcCall('eth_sendTransaction', [
-          { from: activeAddress, to, value: `0x${wei.toString(16)}` },
+        const wei = parseEther(normalizedAmount);
+        const valueHex = `0x${wei.toString(16)}`;
+        const hash = await rpcCall(settings.rpcUrl, 'eth_sendTransaction', [
+          { from: fromAddr, to, value: valueHex },
         ]);
         await appendTx({
           id: `${Date.now()}`,
           type: 'SEND_NATIVE',
-          summary: `Wysłano ${amount} ${NETWORK_CONFIG.symbol} → ${to} (${hash || 'ok'})`,
+          summary: `Wysłano ${normalizedAmount} ${settings.symbol} → ${to} (${hash || 'ok'})`,
         });
-        await refreshBalance(activeAddress);
+        await refreshBalance(fromAddr);
         setSendModalVisible(false);
+        Alert.alert('Wysłano', `Wysłano ${normalizedAmount} ${settings.symbol} na ${to}`);
       } catch (err) {
         Alert.alert('Wysyłka', err.message || 'Błąd wysyłki w sieci RPC.');
       } finally {
@@ -326,6 +484,7 @@ export default function App() {
       }
       return;
     }
+
     const target = tokens.find((t) => t.id === sendAssetId);
     if (!target || target.balance < amount) {
       Alert.alert('Saldo', 'Za mało tokenów na koncie.');
@@ -343,12 +502,12 @@ export default function App() {
     });
     setSendModalVisible(false);
   };
+
   const portfolioValuePln = useMemo(() => {
-    const tokensTotal = tokens.reduce(
+    return tokens.reduce(
       (acc, t) => acc + Number(t.balance || 0) * Number(t.pricePln || 0),
       0
     );
-    return tokensTotal;
   }, [tokens]);
 
   if (booting) {
@@ -358,13 +517,285 @@ export default function App() {
       </SafeAreaView>
     );
   }
+
+  if (screen === 'network') {
+    return (
+      <SafeAreaView style={styles.container}>
+        <ScrollView contentContainerStyle={styles.content}>
+          <View style={styles.headerRow}>
+            <TouchableOpacity
+              style={styles.backBtn}
+              onPress={() => {
+                setDraftSettings(settings);
+                setScreen('main');
+              }}
+            >
+              <Text style={styles.backBtnText}>← Wstecz</Text>
+            </TouchableOpacity>
+            <Text style={styles.title}>Ustawienia Sieci</Text>
+          </View>
+
+          <View style={styles.card}>
+            <Text style={styles.muted}>Nazwa sieci / nagłówek</Text>
+            <TextInput
+              style={styles.input}
+              value={draftSettings.networkName}
+              onChangeText={(v) => setDraftSettings((s) => ({ ...s, networkName: v }))}
+              placeholder="Denis Sitarz"
+              placeholderTextColor={COLORS.textMuted}
+            />
+
+            <Text style={styles.muted}>Symbol waluty natywnej</Text>
+            <TextInput
+              style={styles.input}
+              value={draftSettings.symbol}
+              onChangeText={(v) => setDraftSettings((s) => ({ ...s, symbol: v }))}
+              placeholder="BÓG"
+              placeholderTextColor={COLORS.textMuted}
+              autoCapitalize="characters"
+            />
+
+            <Text style={styles.muted}>RPC URL</Text>
+            <TextInput
+              style={styles.input}
+              value={draftSettings.rpcUrl}
+              onChangeText={(v) => setDraftSettings((s) => ({ ...s, rpcUrl: v }))}
+              placeholder="https://..."
+              placeholderTextColor={COLORS.textMuted}
+              autoCapitalize="none"
+            />
+
+            <Text style={styles.muted}>Chain ID</Text>
+            <TextInput
+              style={styles.input}
+              value={String(draftSettings.chainId)}
+              onChangeText={(v) => setDraftSettings((s) => ({ ...s, chainId: v }))}
+              placeholder="1337"
+              placeholderTextColor={COLORS.textMuted}
+              keyboardType="numeric"
+            />
+
+            <Text style={styles.muted}>Adres faucetu (doładowanie)</Text>
+            <TextInput
+              style={styles.input}
+              value={draftSettings.faucetFrom}
+              onChangeText={(v) => setDraftSettings((s) => ({ ...s, faucetFrom: v }))}
+              placeholder="0x..."
+              placeholderTextColor={COLORS.textMuted}
+              autoCapitalize="none"
+            />
+
+            <Text style={styles.muted}>Kwota doładowania (HEX wei — stałe 100 BÓG)</Text>
+            <TextInput
+              style={styles.input}
+              value={TOP_UP_VALUE_HEX}
+              editable={false}
+              placeholderTextColor={COLORS.textMuted}
+            />
+
+            <View style={styles.row}>
+              <TouchableOpacity style={styles.btn} onPress={handleResetSettings}>
+                <Text style={styles.btnText}>Domyślne</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.btn} onPress={handleSaveSettings}>
+                <Text style={styles.btnText}>Zapisz</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </ScrollView>
+      </SafeAreaView>
+    );
+  }
+
+  if (screen === 'recovery') {
+    return (
+      <SafeAreaView style={styles.container}>
+        <ScrollView contentContainerStyle={styles.content}>
+          <View style={styles.headerRow}>
+            <TouchableOpacity style={styles.backBtn} onPress={() => setScreen('main')}>
+              <Text style={styles.backBtnText}>← Wstecz</Text>
+            </TouchableOpacity>
+            <Text style={styles.title}>Ustawienia Recovery</Text>
+          </View>
+
+          <View style={styles.card}>
+            <Text style={styles.sectionTitle}>Kopia zapasowa aktywnego portfela</Text>
+            <Text style={styles.muted}>Adres aktywny</Text>
+            <Text style={styles.mono}>{activeAddress || 'Brak portfela'}</Text>
+
+            <Text style={styles.muted}>Private Key</Text>
+            <Text style={styles.mono}>{savedPrivateKey || 'Brak zapisanego klucza'}</Text>
+            <TouchableOpacity
+              style={styles.btn}
+              onPress={() => copySecretValue('Private Key', savedPrivateKey)}
+            >
+              <Text style={styles.btnText}>Kopiuj Private Key</Text>
+            </TouchableOpacity>
+
+            <Text style={styles.muted}>Mnemonic (fraza seed)</Text>
+            <Text style={styles.mono}>{savedMnemonic || 'Brak zapisanego mnemonika'}</Text>
+            <TouchableOpacity
+              style={styles.btn}
+              onPress={() => copySecretValue('Mnemonic', savedMnemonic)}
+            >
+              <Text style={styles.btnText}>Kopiuj Mnemonic</Text>
+            </TouchableOpacity>
+          </View>
+
+          <View style={styles.card}>
+            <Text style={styles.sectionTitle}>Przywróć / importuj portfel</Text>
+            <View style={styles.row}>
+              <TouchableOpacity
+                style={[
+                  styles.btn,
+                  recoverType === 'mnemonic' && { borderColor: '#FFFFFF', borderWidth: 2 },
+                ]}
+                onPress={() => setRecoverType('mnemonic')}
+              >
+                <Text style={styles.btnText}>Mnemonik</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.btn,
+                  recoverType === 'privateKey' && { borderColor: '#FFFFFF', borderWidth: 2 },
+                ]}
+                onPress={() => setRecoverType('privateKey')}
+              >
+                <Text style={styles.btnText}>Klucz prywatny</Text>
+              </TouchableOpacity>
+            </View>
+            <TextInput
+              style={styles.input}
+              value={recoverInput}
+              onChangeText={setRecoverInput}
+              placeholder={
+                recoverType === 'mnemonic' ? 'Wpisz frazę seed...' : 'Wpisz klucz prywatny 0x...'
+              }
+              placeholderTextColor={COLORS.textMuted}
+              autoCapitalize="none"
+              multiline={recoverType === 'mnemonic'}
+            />
+            <TouchableOpacity style={styles.btn} onPress={handleRecoverWallet}>
+              <Text style={styles.btnText}>Zapisz i przywróć</Text>
+            </TouchableOpacity>
+          </View>
+        </ScrollView>
+      </SafeAreaView>
+    );
+  }
+
+  if (!activeAddress) {
+    return (
+      <SafeAreaView style={[styles.container, styles.welcomeContainer]}>
+        <View style={styles.welcomeTopBar}>
+          <TouchableOpacity
+            style={styles.gearBtn}
+            onPress={() => {
+              setDraftSettings(settings);
+              setScreen('network');
+            }}
+          >
+            <Text style={styles.btnText}>⚙ Sieć</Text>
+          </TouchableOpacity>
+        </View>
+
+        <View style={styles.welcomeContent}>
+          <Text style={styles.welcomeTitle}>{settings.networkName}</Text>
+          <Text style={styles.welcomeBrand}>BÓG WALLET</Text>
+          <Text style={styles.welcomeSubtitle}>Piesek Kojotek</Text>
+
+          <View style={styles.welcomeButtons}>
+            <TouchableOpacity style={styles.welcomeBtn} onPress={handleCreateWallet}>
+              <Text style={styles.welcomeBtnText}>NOWY PORTFEL</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.welcomeBtn}
+              onPress={() => {
+                setRecoverType('mnemonic');
+                setRecoverModalVisible(true);
+              }}
+            >
+              <Text style={styles.welcomeBtnText}>ODZYSKAJ PORTFEL</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+
+        <Modal visible={recoverModalVisible} transparent animationType="slide">
+          <View style={styles.modalBackdrop}>
+            <View style={styles.card}>
+              <Text style={styles.sectionTitle}>Odzyskaj portfel EVM</Text>
+              <View style={styles.row}>
+                <TouchableOpacity
+                  style={[
+                    styles.btn,
+                    recoverType === 'mnemonic' && { borderColor: '#FFFFFF', borderWidth: 2 },
+                  ]}
+                  onPress={() => setRecoverType('mnemonic')}
+                >
+                  <Text style={styles.btnText}>Mnemonik</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[
+                    styles.btn,
+                    recoverType === 'privateKey' && { borderColor: '#FFFFFF', borderWidth: 2 },
+                  ]}
+                  onPress={() => setRecoverType('privateKey')}
+                >
+                  <Text style={styles.btnText}>Klucz prywatny</Text>
+                </TouchableOpacity>
+              </View>
+              <TextInput
+                style={styles.input}
+                value={recoverInput}
+                onChangeText={setRecoverInput}
+                placeholder={
+                  recoverType === 'mnemonic' ? 'Wpisz frazę seed...' : 'Wpisz klucz prywatny 0x...'
+                }
+                placeholderTextColor={COLORS.textMuted}
+                autoCapitalize="none"
+                multiline={recoverType === 'mnemonic'}
+              />
+              <View style={styles.row}>
+                <TouchableOpacity style={styles.btn} onPress={() => setRecoverModalVisible(false)}>
+                  <Text style={styles.btnText}>Anuluj</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={styles.btn} onPress={handleRecoverWallet}>
+                  <Text style={styles.btnText}>Zapisz</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
+      </SafeAreaView>
+    );
+  }
+
   return (
     <SafeAreaView style={styles.container}>
       <ScrollView contentContainerStyle={styles.content}>
-        <Text style={styles.title}>{NETWORK_CONFIG.networkName}</Text>
-        <Text style={styles.muted}>
-          RPC: {NETWORK_CONFIG.rpcUrl} · Chain ID: {NETWORK_CONFIG.chainId}
-        </Text>
+        <View style={styles.headerRow}>
+          <View style={styles.flex1}>
+            <Text style={styles.title}>{settings.networkName}</Text>
+            <Text style={styles.muted}>
+              RPC: {settings.rpcUrl} · Chain ID: {settings.chainId}
+            </Text>
+          </View>
+          <View style={styles.headerActions}>
+            <TouchableOpacity
+              style={styles.gearBtn}
+              onPress={() => {
+                setDraftSettings(settings);
+                setScreen('network');
+              }}
+            >
+              <Text style={styles.btnText}>⚙ Sieć</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.gearBtn} onPress={() => setScreen('recovery')}>
+              <Text style={styles.btnText}>🔑 Recovery</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
 
         <View style={styles.tabs}>
           {[
@@ -384,13 +815,14 @@ export default function App() {
             </TouchableOpacity>
           ))}
         </View>
+
         {activeTab === 'wallet' && (
           <>
             <View style={styles.card}>
               <Text style={styles.muted}>Adres aktywny</Text>
-              <Text style={styles.mono}>{activeAddress || 'Brak portfela'}</Text>
+              <Text style={styles.mono}>{activeAddress}</Text>
               <Text style={styles.balance}>
-                {balanceBog} {NETWORK_CONFIG.symbol}
+                {balanceBog} {settings.symbol}
               </Text>
               <Text style={styles.muted}>
                 Wartość tokenów: {formatPln(portfolioValuePln)} · BTC ref: {formatPln(pricePln)}
@@ -398,35 +830,27 @@ export default function App() {
             </View>
 
             <View style={styles.row}>
-              <TouchableOpacity style={styles.btn} onPress={handleCreateWallet}>
-                <Text style={styles.btnText}>Nowy</Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={styles.btn} onPress={() => setRecoverModalVisible(true)}>
-                <Text style={styles.btnText}>Przywróć</Text>
+              <TouchableOpacity style={styles.btn} onPress={() => setActiveAddress('')}>
+                <Text style={styles.btnText}>Wyloguj / Zmień</Text>
               </TouchableOpacity>
               <TouchableOpacity style={styles.btn} onPress={handleTopUp} disabled={loading}>
-                <Text style={styles.btnText}>{loading ? '...' : 'Doładuj'}</Text>
+                <Text style={styles.btnText}>
+                  {loading ? '...' : `Doładuj ${TOP_UP_AMOUNT_BOG} ${settings.symbol}`}
+                </Text>
               </TouchableOpacity>
             </View>
 
             <View style={styles.row}>
-              <TouchableOpacity
-                style={styles.btn}
-                onPress={() => setReceiveModalVisible(true)}
-                disabled={!activeAddress}
-              >
+              <TouchableOpacity style={styles.btn} onPress={() => setReceiveModalVisible(true)}>
                 <Text style={styles.btnText}>Odbierz</Text>
               </TouchableOpacity>
-              <TouchableOpacity
-                style={styles.btn}
-                onPress={() => openSendFor('NATIVE')}
-                disabled={!activeAddress}
-              >
-                <Text style={styles.btnText}>Wyślij {NETWORK_CONFIG.symbol}</Text>
+              <TouchableOpacity style={styles.btn} onPress={() => openSendFor('NATIVE')}>
+                <Text style={styles.btnText}>Wyślij {settings.symbol}</Text>
               </TouchableOpacity>
             </View>
           </>
         )}
+
         {activeTab === 'tokens' && (
           <View style={styles.card}>
             <Text style={styles.sectionTitle}>Twoje tokeny</Text>
@@ -458,6 +882,7 @@ export default function App() {
             )}
           </View>
         )}
+
         {activeTab === 'create' && (
           <View style={styles.card}>
             <Text style={styles.sectionTitle}>Utwórz własny token</Text>
@@ -465,14 +890,14 @@ export default function App() {
               style={styles.input}
               value={tokenName}
               onChangeText={setTokenName}
-              placeholder="Nazwa tokena (np. Złoto Sitarza)"
+              placeholder="Nazwa tokena"
               placeholderTextColor={COLORS.textMuted}
             />
             <TextInput
               style={styles.input}
               value={tokenSymbol}
               onChangeText={setTokenSymbol}
-              placeholder="Symbol (np. ZLS)"
+              placeholder="Symbol"
               placeholderTextColor={COLORS.textMuted}
               autoCapitalize="characters"
             />
@@ -480,7 +905,7 @@ export default function App() {
               style={styles.input}
               value={tokenPrice}
               onChangeText={setTokenPrice}
-              placeholder="Cena w PLN (np. 12.50)"
+              placeholder="Cena w PLN"
               placeholderTextColor={COLORS.textMuted}
               keyboardType="decimal-pad"
             />
@@ -488,7 +913,7 @@ export default function App() {
               style={styles.input}
               value={tokenSupply}
               onChangeText={setTokenSupply}
-              placeholder="Podaż początkowa (np. 1000)"
+              placeholder="Podaż początkowa"
               placeholderTextColor={COLORS.textMuted}
               keyboardType="numeric"
             />
@@ -510,6 +935,7 @@ export default function App() {
             </View>
           </View>
         )}
+
         {activeTab === 'tx' && (
           <View style={styles.card}>
             <Text style={styles.sectionTitle}>Historia operacji</Text>
@@ -527,29 +953,6 @@ export default function App() {
           </View>
         )}
       </ScrollView>
-      <Modal visible={recoverModalVisible} transparent animationType="slide">
-        <View style={styles.modalBackdrop}>
-          <View style={styles.card}>
-            <Text style={styles.sectionTitle}>Przywróć adres</Text>
-            <TextInput
-              style={styles.input}
-              value={recoverInput}
-              onChangeText={setRecoverInput}
-              placeholder="0x..."
-              placeholderTextColor={COLORS.textMuted}
-              autoCapitalize="none"
-            />
-            <View style={styles.row}>
-              <TouchableOpacity style={styles.btn} onPress={() => setRecoverModalVisible(false)}>
-                <Text style={styles.btnText}>Anuluj</Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={styles.btn} onPress={handleRecoverWallet}>
-                <Text style={styles.btnText}>Zapisz</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </View>
-      </Modal>
 
       <Modal visible={receiveModalVisible} transparent animationType="slide">
         <View style={styles.modalBackdrop}>
@@ -571,7 +974,7 @@ export default function App() {
       <Modal visible={sendModalVisible} transparent animationType="slide">
         <View style={styles.modalBackdrop}>
           <View style={styles.card}>
-            <Text style={styles.sectionTitle}>Wyślij</Text>
+            <Text style={styles.sectionTitle}>Wyślij {settings.symbol}</Text>
             <TextInput
               style={styles.input}
               value={sendTo}
@@ -584,7 +987,7 @@ export default function App() {
               style={styles.input}
               value={sendAmount}
               onChangeText={setSendAmount}
-              placeholder="Ilość"
+              placeholder={`Ilość ${settings.symbol} (np. 10)`}
               placeholderTextColor={COLORS.textMuted}
               keyboardType="decimal-pad"
             />
@@ -593,7 +996,7 @@ export default function App() {
                 <Text style={styles.btnText}>Anuluj</Text>
               </TouchableOpacity>
               <TouchableOpacity style={styles.btn} onPress={handleSendTransfer} disabled={loading}>
-                <Text style={styles.btnText}>{loading ? '...' : 'Wyślij'}</Text>
+                <Text style={styles.btnText}>{loading ? '...' : `Wyślij ${settings.symbol}`}</Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -607,6 +1010,25 @@ const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: COLORS.bg },
   content: { padding: 16, gap: 12 },
   flex1: { flex: 1 },
+  headerRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  headerActions: { flexDirection: 'row', gap: 6 },
+  backBtn: {
+    backgroundColor: COLORS.yellowSoft,
+    borderColor: COLORS.border,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+  },
+  backBtnText: { color: COLORS.yellow, fontWeight: '700', fontSize: 13 },
+  gearBtn: {
+    backgroundColor: COLORS.yellowSoft,
+    borderColor: COLORS.border,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+  },
   title: { color: COLORS.yellow, fontSize: 22, fontWeight: '700' },
   sectionTitle: { color: COLORS.yellow, fontSize: 16, fontWeight: '700' },
   tabs: { flexDirection: 'row', gap: 6, flexWrap: 'wrap' },
@@ -684,5 +1106,55 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderRadius: 8,
     padding: 10,
+  },
+  welcomeContainer: {
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  welcomeTopBar: {
+    position: 'absolute',
+    top: 16,
+    right: 16,
+  },
+  welcomeContent: {
+    alignItems: 'center',
+    padding: 24,
+    width: '100%',
+  },
+  welcomeTitle: {
+    color: COLORS.yellow,
+    fontSize: 28,
+    fontWeight: '800',
+    textAlign: 'center',
+  },
+  welcomeBrand: {
+    color: COLORS.yellow,
+    fontSize: 36,
+    fontWeight: '900',
+    textAlign: 'center',
+    marginVertical: 4,
+  },
+  welcomeSubtitle: {
+    color: '#FFFFFF',
+    fontSize: 20,
+    fontWeight: '700',
+    marginBottom: 40,
+  },
+  welcomeButtons: {
+    width: '100%',
+    gap: 12,
+  },
+  welcomeBtn: {
+    backgroundColor: 'transparent',
+    borderColor: COLORS.yellow,
+    borderWidth: 2,
+    borderRadius: 12,
+    paddingVertical: 14,
+    alignItems: 'center',
+  },
+  welcomeBtnText: {
+    color: COLORS.yellow,
+    fontWeight: '700',
+    fontSize: 16,
   },
 });
