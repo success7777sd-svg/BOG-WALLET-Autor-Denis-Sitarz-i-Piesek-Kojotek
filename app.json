@@ -1,0 +1,28 @@
+{
+  "expo": {
+    "name": "BÓG WALLET",
+    "slug": "bog-wallet",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "splash": {
+      "image": "./assets/icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#050505"
+    },
+    "android": {
+      "package": "com.denissitarz.bogwallet",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/icon.png",
+        "backgroundColor": "#050505"
+      }
+    },
+    "extra": {
+      "eas": {
+        "projectId": "ffb93cae-4cfb-4007-a66b-e77d4f456ce1"
+      }
+    },
+    "owner": "success007"
+  }
+}
